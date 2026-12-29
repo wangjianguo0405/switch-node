@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## v1.1.4
+
+- **Fixed PATH configuration failing even when run as administrator.** PATH was read and written through `powershell`, which failed on machines where PowerShell is restricted, missing, or its stdout code page mangles non-ASCII paths. Both now go straight to the Windows registry (`RegOpenKeyExW`/`RegQueryValueExW`/`RegSetValueExW`) — UTF-16 in and out, `REG_EXPAND_SZ` preserved, and "is admin" is simply whether the machine PATH key is writable.
+- **Fixed fresh installs ending up with `node` still not found.** The setup wizard now switches to the version it just installed, creating the `current` junction and triggering PATH configuration. `configure_path` refuses to report success while `current` is missing, and verifies a write by re-reading the registry.
+- **Fixed "Restart as administrator" doing nothing when a system Node.js shadowed a user-scope entry.** An elevated `configure_path` now rewrites the machine PATH instead of short-circuiting on "already configured". If UAC is refused, the app is reopened unelevated instead of disappearing.
+- Logs are now written to `logs/switch-node.log` next to the executable, so GUI builds without a console can be diagnosed.
+
 ## v1.1.3
 
 - **Fixed PATH detection failing outright on a CJK Windows.** PATH is read through `powershell` and parsed as strict UTF-8, but PowerShell writes a redirected stdout in the console codepage (CP936/CP932) — so any non-ASCII path, such as a Chinese or Japanese user name, came back as bytes `serde_json` rejected with `invalid unicode code point`. The script now escapes every non-ASCII character as `\uXXXX`, making the output pure ASCII, which is byte-identical in every codepage.
