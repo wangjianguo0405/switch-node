@@ -17,7 +17,7 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    init_logging();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -67,6 +67,51 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// Writes log lines to stderr (visible in `tauri dev`) and to
+/// `<exe dir>/logs/switch-node.log`, so a GUI release build — which has no
+/// console — still leaves something to diagnose a failed setup from.
+fn init_logging() {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+
+    let dir = config::logs_dir();
+    let path = dir.join("switch-node.log");
+    let rotated = dir.join("switch-node.previous.log");
+    if std::fs::metadata(&path).map_or(false, |m| m.len() > 1_000_000) {
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&path, &rotated);
+    }
+
+    match std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+    {
+        Ok(file) => {
+            builder
+                .target(env_logger::Target::Pipe(Box::new(LogTee(file))))
+                .init();
+            info!("Logging to {}", path.display());
+        }
+        Err(_) => {
+            builder.init();
+        }
+    }
+}
+
+struct LogTee(std::fs::File);
+
+impl std::io::Write for LogTee {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        self.0.flush()
+    }
 }
 
 // ── Update commands ────────────────────────────────────────────

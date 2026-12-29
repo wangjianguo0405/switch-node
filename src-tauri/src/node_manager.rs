@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::error::AppError;
 use log::{error, info};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -270,13 +270,23 @@ fn broadcast_environment_change() {
 // It is written once, here, and never touched again — day-to-day version
 // switches only re-point the junction (see `perform_switch`).
 
-/// Machine entries precede user entries in the effective PATH, so only a
-/// machine entry can outrank an already-installed Node.js.
-const MACHINE_ENV_KEY: (&str, &str) = (
-    "LocalMachine",
-    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-);
-const USER_ENV_KEY: (&str, &str) = ("CurrentUser", "Environment");
+/// Which registry scope a PATH value lives in. Machine entries precede user
+/// entries in the effective PATH, so only a machine entry can outrank an
+/// already-installed Node.js.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathScope {
+    Machine,
+    User,
+}
+
+impl PathScope {
+    fn label(self) -> &'static str {
+        match self {
+            PathScope::Machine => "machine",
+            PathScope::User => "user",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,7 +297,7 @@ pub struct PathStatus {
     pub scope: Option<String>,
     /// The directory that needs to be on PATH, for display in the UI.
     pub link_path: String,
-    /// The current process is elevated, so the machine PATH is writable.
+    /// The machine PATH is writable from this process (i.e. it is elevated).
     pub is_admin: bool,
     /// A `node.exe` outside `nodeRoot` that precedes our entry and would
     /// therefore win. `None` when nothing shadows us.
@@ -298,7 +308,6 @@ pub struct PathStatus {
     pub written: bool,
 }
 
-#[derive(Deserialize)]
 struct RawPathEnvironment {
     machine: String,
     user: String,
@@ -323,48 +332,302 @@ fn split_path(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Expand `%NAME%` references in a PATH entry so existence checks work on
+/// entries like `%ProgramFiles%\nodejs`. Unknown variables are left as-is.
+fn expand_env_vars(entry: &str) -> String {
+    let mut out = String::with_capacity(entry.len());
+    let mut rest = entry;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(value) if !name.is_empty() => out.push_str(&value),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Direct Win32 registry access for the PATH values.
+///
+/// Reading and writing go through advapi32 rather than `powershell`, for three
+/// reasons: a redirected PowerShell stdout comes back in the console code page
+/// (CP936/CP932 on CJK Windows), so non-ASCII paths had to be hand-escaped to
+/// survive; spawning PowerShell fails outright where it is blocked by policy or
+/// missing from PATH; and `RegQueryValueExW` hands back UTF-16 straight from the
+/// registry, so there is no code page or expansion to get wrong.
+#[cfg(windows)]
+mod registry {
+    use super::*;
+    use log::info;
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Hkey = *mut c_void;
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    const ENV_VALUE: &str = "Path";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut Hkey,
+        ) -> u32;
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            sam: u32,
+            security_attributes: *mut c_void,
+            result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegSetValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: Hkey) -> u32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn predefined(id: u32) -> Hkey {
+        (id as i32) as isize as Hkey
+    }
+
+    fn root_for(scope: PathScope) -> Hkey {
+        match scope {
+            PathScope::Machine => predefined(0x8000_0002), // HKEY_LOCAL_MACHINE
+            PathScope::User => predefined(0x8000_0001),    // HKEY_CURRENT_USER
+        }
+    }
+
+    fn subkey_for(scope: PathScope) -> &'static str {
+        match scope {
+            PathScope::Machine => r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            PathScope::User => "Environment",
+        }
+    }
+
+    fn reg_error(action: &str, scope: PathScope, status: u32) -> AppError {
+        AppError::Process(format!(
+            "Failed to {} {} PATH: {} (Windows error {})",
+            action,
+            scope.label(),
+            std::io::Error::from_raw_os_error(status as i32),
+            status
+        ))
+    }
+
+    /// Read the raw (unexpanded) `Path` value for a scope. A missing key or
+    /// value reads as "".
+    pub fn read_path(scope: PathScope) -> Result<String, AppError> {
+        let subkey = wide(subkey_for(scope));
+        let mut key: Hkey = ptr::null_mut();
+        let status =
+            unsafe { RegOpenKeyExW(root_for(scope), subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(String::new());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(reg_error("read", scope, status));
+        }
+
+        let name = wide(ENV_VALUE);
+        let mut value_type: u32 = 0;
+        let mut len: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            unsafe { RegCloseKey(key) };
+            return Ok(String::new());
+        }
+        if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+            unsafe { RegCloseKey(key) };
+            return Err(reg_error("read", scope, status));
+        }
+
+        let mut buf = vec![0u16; ((len as usize + 1) / 2).max(1)];
+        let mut cap = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cap,
+            )
+        };
+        unsafe { RegCloseKey(key) };
+        if status != ERROR_SUCCESS {
+            return Err(reg_error("read", scope, status));
+        }
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return Ok(String::new());
+        }
+
+        let units = ((cap as usize) / 2).min(buf.len());
+        Ok(String::from_utf16_lossy(&buf[..units])
+            .trim_end_matches('\0')
+            .to_string())
+    }
+
+    /// Write `Path` as `REG_EXPAND_SZ`, so `%SystemRoot%`-style references stay
+    /// references instead of being frozen into literals.
+    pub fn write_path(scope: PathScope, value: &str) -> Result<(), AppError> {
+        let subkey = wide(subkey_for(scope));
+        let mut key: Hkey = ptr::null_mut();
+        let mut disposition: u32 = 0;
+        let status = unsafe {
+            RegCreateKeyExW(
+                root_for(scope),
+                subkey.as_ptr(),
+                0,
+                ptr::null_mut(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                ptr::null_mut(),
+                &mut key,
+                &mut disposition,
+            )
+        };
+        if status == ERROR_ACCESS_DENIED {
+            return Err(AppError::AdminRequired);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(reg_error("write", scope, status));
+        }
+
+        let name = wide(ENV_VALUE);
+        let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_EXPAND_SZ,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            )
+        };
+        unsafe { RegCloseKey(key) };
+        if status == ERROR_ACCESS_DENIED {
+            return Err(AppError::AdminRequired);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(reg_error("write", scope, status));
+        }
+        info!("Wrote {} PATH", scope.label());
+        Ok(())
+    }
+
+    /// Can this process write the machine PATH right now? Probing the key is
+    /// more accurate than a role check: it is exactly the access a write needs.
+    pub fn machine_writable() -> bool {
+        let subkey = wide(subkey_for(PathScope::Machine));
+        let mut key: Hkey = ptr::null_mut();
+        let status = unsafe {
+            RegOpenKeyExW(
+                root_for(PathScope::Machine),
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut key,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            unsafe { RegCloseKey(key) };
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod registry {
+    use super::*;
+
+    pub fn read_path(_scope: PathScope) -> Result<String, AppError> {
+        Ok(String::new())
+    }
+
+    pub fn write_path(_scope: PathScope, _value: &str) -> Result<(), AppError> {
+        Err(AppError::Generic(
+            "PATH configuration is only supported on Windows".to_string(),
+        ))
+    }
+
+    pub fn machine_writable() -> bool {
+        false
+    }
+}
+
 /// Read both PATH scopes straight out of the registry.
 ///
 /// The process environment is deliberately not used: it is a snapshot taken at
 /// launch, so it goes stale the moment we write, and it cannot say which scope
 /// an entry came from.
 fn read_path_environment() -> Result<RawPathEnvironment, AppError> {
-    const SCRIPT: &str = r#"
-$m = [Environment]::GetEnvironmentVariable("PATH", "Machine"); if ($null -eq $m) { $m = "" }
-$u = [Environment]::GetEnvironmentVariable("PATH", "User"); if ($null -eq $u) { $u = "" }
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$json = [pscustomobject]@{ machine = $m; user = $u; admin = $admin } | ConvertTo-Json -Compress
-
-# Leave as pure ASCII. On a CJK Windows the console codepage is CP936/CP932, so a
-# non-ASCII path (e.g. C:\用户\...) comes back as bytes that are not valid UTF-8
-# and serde_json rejects the whole response.
--join ($json.ToCharArray() | ForEach-Object {
-    if ([int]$_ -gt 127) { "\u{0:x4}" -f [int]$_ } else { $_ }
-})
-"#;
-
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        SCRIPT,
-    ]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(AppError::Process(format!(
-            "Failed to read PATH: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| AppError::Parse(format!("Failed to parse PATH environment: {}", e)))
+    Ok(RawPathEnvironment {
+        machine: registry::read_path(PathScope::Machine)?,
+        user: registry::read_path(PathScope::User)?,
+        admin: registry::machine_writable(),
+    })
 }
 
 fn build_path_status(config: &AppConfig, env: &RawPathEnvironment) -> PathStatus {
@@ -372,8 +635,16 @@ fn build_path_status(config: &AppConfig, env: &RawPathEnvironment) -> PathStatus
     let link_norm = normalize_path_entry(&link_path.to_string_lossy());
     let root_norm = normalize_path_entry(&config.node_root);
 
-    let machine = split_path(&env.machine);
-    let user = split_path(&env.user);
+    // Entries are expanded for the checks below (the registry value is read raw
+    // so it can be written back without freezing `%SystemRoot%`-style refs).
+    let machine: Vec<String> = split_path(&env.machine)
+        .into_iter()
+        .map(|e| expand_env_vars(&e))
+        .collect();
+    let user: Vec<String> = split_path(&env.user)
+        .into_iter()
+        .map(|e| expand_env_vars(&e))
+        .collect();
 
     let in_machine = machine.iter().any(|e| normalize_path_entry(e) == link_norm);
     let in_user = user.iter().any(|e| normalize_path_entry(e) == link_norm);
@@ -430,12 +701,29 @@ pub fn check_path_status(config: &AppConfig) -> Result<PathStatus, AppError> {
 ///
 /// Prefers the machine PATH so the entry outranks an already-installed Node.js,
 /// and falls back to the user PATH (which needs no elevation) when that is
-/// refused. Writes nothing if the entry is already there.
+/// refused. Writes nothing if the entry is already there — unless a foreign
+/// node.exe outranks it and this process is elevated, in which case it is
+/// prepended to the machine PATH so it wins again.
 pub fn configure_path(config: &AppConfig) -> Result<PathStatus, AppError> {
     let link_path = current_link_path(config);
 
+    // `{nodeRoot}\current` only exists once a version has been switched to.
+    // Adding it to PATH before that reports success for a directory that is not
+    // there, and `node` stays unresolved.
+    if !link_path.exists() {
+        return Err(AppError::Generic(format!(
+            "{} does not exist yet — switch to a version first",
+            link_path.display()
+        )));
+    }
+
     let existing = check_path_status(config)?;
-    if existing.configured {
+    // An entry already on PATH only settles it when nothing outranks it. When a
+    // foreign node.exe does, the fix is a machine entry (which precedes user
+    // entries) — a user-scope entry left by an earlier unprivileged run must not
+    // short-circuit that, or "restart as administrator" would change nothing.
+    let can_repair_shadow = existing.shadowed_by.is_some() && existing.is_admin;
+    if existing.configured && !can_repair_shadow {
         info!(
             "{} is already on PATH ({} scope), leaving it alone",
             existing.link_path,
@@ -444,17 +732,22 @@ pub fn configure_path(config: &AppConfig) -> Result<PathStatus, AppError> {
         return Ok(existing);
     }
 
-    let machine_err = match write_path_entry(config, &link_path, MACHINE_ENV_KEY.0, MACHINE_ENV_KEY.1)
-    {
+    let machine_err = match write_path_entry(config, &link_path, PathScope::Machine) {
         Ok(()) => return finish_path_write(config),
         Err(e) => e,
     };
+    if existing.configured {
+        // Only a machine entry can outrank the shadowing node.exe, so the user
+        // fallback cannot repair this.
+        error!("Machine PATH write failed: {}", machine_err);
+        return Err(machine_err);
+    }
     info!(
         "Machine PATH write failed ({}), falling back to the user PATH",
         machine_err
     );
 
-    match write_path_entry(config, &link_path, USER_ENV_KEY.0, USER_ENV_KEY.1) {
+    match write_path_entry(config, &link_path, PathScope::User) {
         Ok(()) => finish_path_write(config),
         Err(user_err) => {
             error!("User PATH write failed too: {}", user_err);
@@ -471,103 +764,50 @@ pub fn configure_path(config: &AppConfig) -> Result<PathStatus, AppError> {
 fn finish_path_write(config: &AppConfig) -> Result<PathStatus, AppError> {
     broadcast_environment_change();
     let mut status = check_path_status(config)?;
+    if !status.configured {
+        return Err(AppError::Process(format!(
+            "PATH was updated but {} is still missing from it",
+            status.link_path
+        )));
+    }
     status.written = true;
     Ok(status)
 }
 
 /// Prepend the link to PATH in the given registry scope.
-///
-/// Goes through the .NET registry API rather than PowerShell's registry
-/// provider, for two reasons. `Get-ItemProperty` expands `%SystemRoot%`-style
-/// references on read, so writing its result back would freeze every variable
-/// in the user's PATH into a literal path; `DoNotExpandEnvironmentNames` keeps
-/// the value as found. And a denied write is reported by exit code rather than
-/// by message, since the registry error text is localized.
-fn write_path_entry(
-    config: &AppConfig,
-    link_path: &Path,
-    hive: &str,
-    sub_key: &str,
-) -> Result<(), AppError> {
-    const SCRIPT: &str = r#"
-$ErrorActionPreference = "Stop"
-$link     = $env:SWITCH_NODE_LINK
-$root     = $env:SWITCH_NODE_ROOT
-$hiveName = $env:SWITCH_NODE_HIVE
-$subKey   = $env:SWITCH_NODE_SUBKEY
-
-try {
-    $hive = if ($hiveName -eq "LocalMachine") {
-        [Microsoft.Win32.Registry]::LocalMachine
-    } else {
-        [Microsoft.Win32.Registry]::CurrentUser
-    }
-
-    $key = $hive.OpenSubKey($subKey, $true)
-    if ($null -eq $key) { $key = $hive.CreateSubKey($subKey) }
-
-    $raw = $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    if ($null -eq $raw) { $raw = "" }
-
-    $entries = $raw -split ';' | Where-Object { $_.Trim() -ne "" }
-
-    # Drop per-version directories left behind by older builds of this app
-    $versionPattern = '^' + [regex]::Escape($root) + '\\\d+\.\d+\.\d+$'
-    $entries = $entries | Where-Object { $_ -notmatch $versionPattern }
-
-    # Drop any existing copy of our own entry so it does not get duplicated
-    $linkTrimmed = $link.TrimEnd('\')
-    $entries = $entries | Where-Object { $_.Trim().TrimEnd('\') -ine $linkTrimmed }
-
-    # Prepend: a later entry loses to an earlier node.exe
-    $entries = @($link) + $entries
-
-    $key.SetValue("Path", ($entries -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
-    $key.Close()
-    Write-Output "OK"
-} catch [System.Security.SecurityException] {
-    exit 2
-} catch [System.UnauthorizedAccessException] {
-    exit 2
-} catch {
-    Write-Error $_.Exception.Message
-    exit 1
-}
-"#;
-
-    let mut cmd = Command::new("powershell");
-    cmd.env("SWITCH_NODE_LINK", link_path.as_os_str())
-        .env("SWITCH_NODE_ROOT", &config.node_root)
-        .env("SWITCH_NODE_HIVE", hive)
-        .env("SWITCH_NODE_SUBKEY", sub_key)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            SCRIPT,
-        ]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-    let output = cmd.output()?;
-
-    // The script exits 2 for a refused write, whatever the system language
-    if output.status.code() == Some(2) {
-        return Err(AppError::AdminRequired);
-    }
-    if !output.status.success() {
-        return Err(AppError::Process(format!(
-            "Failed to write {}\\{}: {}",
-            hive,
-            sub_key,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-
-    info!("Added {} to {}\\{}", link_path.display(), hive, sub_key);
+fn write_path_entry(config: &AppConfig, link_path: &Path, scope: PathScope) -> Result<(), AppError> {
+    let raw = registry::read_path(scope)?;
+    let link = link_path.to_string_lossy().to_string();
+    let updated = prepend_path_entry(&raw, &link, &config.node_root);
+    registry::write_path(scope, &updated)?;
+    info!("Added {} to {} PATH", link, scope.label());
     Ok(())
+}
+
+/// Put `link` in front of the entries in `raw`, dropping duplicates of itself
+/// and per-version directories left behind by older builds of this app.
+fn prepend_path_entry(raw: &str, link: &str, node_root: &str) -> String {
+    let link_norm = normalize_path_entry(link);
+    // `-notmatch` in the old PowerShell script was case-insensitive too
+    let version_pattern = regex::Regex::new(&format!(
+        "(?i)^{}\\\\\\d+\\.\\d+\\.\\d+$",
+        regex::escape(node_root)
+    ))
+    .ok();
+
+    let mut entries: Vec<String> = split_path(raw)
+        .into_iter()
+        .filter(|entry| {
+            version_pattern
+                .as_ref()
+                .map_or(true, |p| !p.is_match(entry.trim_end_matches('\\')))
+        })
+        .filter(|entry| normalize_path_entry(entry) != link_norm)
+        .collect();
+
+    // Prepend: a later entry loses to an earlier node.exe
+    entries.insert(0, link.to_string());
+    entries.join(";")
 }
 
 /// Relaunch this executable elevated, so the machine PATH becomes writable.
@@ -580,7 +820,14 @@ pub fn relaunch_as_admin() -> Result<(), AppError> {
     const SCRIPT: &str = r#"
 $p = Get-Process -Id $env:SWITCH_NODE_PID -ErrorAction SilentlyContinue
 if ($p) { $p.WaitForExit() }
-Start-Process -FilePath $env:SWITCH_NODE_EXE -Verb RunAs
+try {
+    Start-Process -FilePath $env:SWITCH_NODE_EXE -Verb RunAs -ErrorAction Stop
+} catch {
+    # Elevation was refused or failed (e.g. the UAC prompt was dismissed or no
+    # administrator credentials were available). Bring the app back unelevated
+    # instead of leaving the user with nothing.
+    Start-Process -FilePath $env:SWITCH_NODE_EXE
+}
 "#;
 
     let exe = std::env::current_exe()?;
@@ -720,4 +967,48 @@ pub fn detect_system_node(config: &AppConfig) -> Option<SystemNodeInfo> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_env_vars_leaves_unknown_refs_alone() {
+        assert_eq!(
+            expand_env_vars(r"%__SWITCH_NODE_NOPE__%\x"),
+            r"%__SWITCH_NODE_NOPE__%\x"
+        );
+        assert_eq!(expand_env_vars("plain"), "plain");
+        assert_eq!(expand_env_vars("100% done"), "100% done");
+    }
+
+    #[test]
+    fn prepend_dedupes_own_entry_and_drops_old_version_dirs() {
+        let raw = [
+            r"D:\Program Files\nodejs\22.1.0",
+            r"C:\Windows",
+            r"d:\program files\nodejs\current\ ",
+            r"D:\Program Files\nodejs\20.1.0\",
+        ]
+        .join(";");
+        let out = prepend_path_entry(
+            &raw,
+            r"D:\Program Files\nodejs\current",
+            r"D:\Program Files\nodejs",
+        );
+        assert_eq!(out, r"D:\Program Files\nodejs\current;C:\Windows");
+    }
+
+    #[test]
+    fn prepend_keeps_other_entries_and_handles_empty_path() {
+        assert_eq!(
+            prepend_path_entry("", r"C:\nodejs\current", r"C:\nodejs"),
+            r"C:\nodejs\current"
+        );
+        assert_eq!(
+            prepend_path_entry(r"%SystemRoot%\system32;;C:\Tools", r"C:\nodejs\current", r"C:\nodejs"),
+            r"C:\nodejs\current;%SystemRoot%\system32;C:\Tools"
+        );
+    }
 }

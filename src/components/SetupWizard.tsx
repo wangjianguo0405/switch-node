@@ -12,6 +12,7 @@ export function SetupWizard() {
     setWizardStep,
     updateConfig,
     downloadVersion,
+    switchVersion,
     refreshRemote,
     refreshLocal,
   } = useNodeStore();
@@ -66,6 +67,9 @@ export function SetupWizard() {
         await refreshRemote(true);
         await downloadVersion(suggestedVersion);
         setInstalledVersion(suggestedVersion);
+        // Activate it right away: `current` is the directory PATH points at,
+        // and switching is also what triggers PATH configuration.
+        await switchVersion(suggestedVersion);
       } catch {
         // Error handled in store
       }

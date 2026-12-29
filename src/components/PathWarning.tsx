@@ -21,6 +21,26 @@ export function PathWarning() {
     configurePath().catch(() => {});
   };
 
+  const configureButton = (
+    <button
+      onClick={handleConfigure}
+      disabled={pathBusy}
+      className="flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded transition-colors disabled:opacity-50"
+    >
+      {pathBusy && <Loader2 size={12} className="animate-spin" />}
+      {pathBusy ? t("path.configuring") : t("path.configure")}
+    </button>
+  );
+
+  const relaunchButton = (
+    <button
+      onClick={relaunchAsAdmin}
+      className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded transition-colors"
+    >
+      {t("path.relaunchAdmin")}
+    </button>
+  );
+
   return (
     <div className="flex items-start gap-2 px-3 py-2 bg-amber-50 dark:bg-amber-950/40 border-t border-amber-200 dark:border-amber-900 text-xs flex-shrink-0">
       <AlertTriangle
@@ -53,23 +73,7 @@ export function PathWarning() {
       </div>
 
       <div className="flex items-center gap-2 flex-shrink-0">
-        {needsConfig ? (
-          <button
-            onClick={handleConfigure}
-            disabled={pathBusy}
-            className="flex items-center gap-1 px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded transition-colors disabled:opacity-50"
-          >
-            {pathBusy && <Loader2 size={12} className="animate-spin" />}
-            {pathBusy ? t("path.configuring") : t("path.configure")}
-          </button>
-        ) : (
-          <button
-            onClick={relaunchAsAdmin}
-            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded transition-colors"
-          >
-            {t("path.relaunchAdmin")}
-          </button>
-        )}
+        {needsConfig || pathStatus.isAdmin ? configureButton : relaunchButton}
         {needsConfig && pathError && (
           <button
             onClick={relaunchAsAdmin}
